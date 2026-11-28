@@ -56,7 +56,7 @@ fun UudishimuScreen() {
             try {
                 news = fetchUudishimuNews()
                 if (news.isEmpty()) {
-                    errorMsg = "Uudiseid ei leitud (lehe struktuur võis muutuda)."
+                    errorMsg = "Uudiseid ei leitud."
                 }
             } catch (e: Exception) {
                 errorMsg = "Viga: ${e.localizedMessage ?: "ühendus ebaõnnestus"}"
@@ -97,7 +97,7 @@ fun UudishimuScreen() {
                     Chip(
                         onClick = { refresh() },
                         label = {
-                            Text(if (isLoading) "Laen..." else "Värskenda uudiseid")
+                            Text(if (isLoading) "Laen..." else "Värskenda (v2)")
                         },
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -165,6 +165,7 @@ suspend fun fetchUudishimuNews(): List<NewsItem> = withContext(Dispatchers.IO) {
     val seenTitles = HashSet<String>()
     val timeRegex = Regex("""\b([ETKNRLP]?\d{1,2}:\d{2})\b""")
 
+    // Viis 1: linkide kaudu
     for (link in doc.select("a")) {
         val title = link.text().trim()
         if (title.length < 15) continue
@@ -199,6 +200,20 @@ suspend fun fetchUudishimuNews(): List<NewsItem> = withContext(Dispatchers.IO) {
 
         result.add(NewsItem(meta = meta, title = title, summary = summary))
         if (result.size >= 35) break
+    }
+
+    // Viis 2 (tagavara): loe otse tekstist kui lingid ei haakunud
+    if (result.isEmpty()) {
+        val bodyText = doc.body().text()
+        val regex = Regex("""([ETKNRLP]?\d{1,2}:\d{2}\s+[^H\n]{2,25}?\s+H)\s+([^\n]{15,220}?)""")
+        for (m in regex.findAll(bodyText)) {
+            val meta = m.groupValues[1].removeSuffix("H").trim()
+            val t = m.groupValues[2].trim()
+            if (seenTitles.add(t)) {
+                result.add(NewsItem(meta = meta, title = t, summary = ""))
+            }
+            if (result.size >= 35) break
+        }
     }
 
     result
