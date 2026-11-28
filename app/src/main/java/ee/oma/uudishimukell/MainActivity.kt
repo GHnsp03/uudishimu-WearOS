@@ -19,7 +19,9 @@ import androidx.wear.compose.material.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.jsoup.Jsoup
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 
 data class NewsItem(
     val meta: String,
@@ -57,7 +59,7 @@ fun UudishimuScreen() {
             expandedIndex = null
             currentPage = 1
             try {
-                val items = fetchUudishimuNews(page = 1)
+                val items = fetchNewsFromApi(page = 1)
                 news = items
                 if (items.isEmpty()) {
                     errorMsg = "Uudiseid ei leitud."
@@ -76,13 +78,13 @@ fun UudishimuScreen() {
             isLoadingMore = true
             val nextPage = currentPage + 1
             try {
-                val newItems = fetchUudishimuNews(page = nextPage)
+                val newItems = fetchNewsFromApi(page = nextPage)
                 if (newItems.isNotEmpty()) {
                     news = news + newItems
                     currentPage = nextPage
                 }
             } catch (e: Exception) {
-                // Vea korral jäävad olemasolevad uudised alles
+                // Vea korral olemasolevaid uudiseid ei kustutata
             } finally {
                 isLoadingMore = false
             }
@@ -111,7 +113,7 @@ fun UudishimuScreen() {
                 contentPadding = PaddingValues(top = 28.dp, bottom = 36.dp, start = 10.dp, end = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                // Ülemine värskendamise nupp
+                // Ülemine nupp
                 item {
                     Chip(
                         onClick = { refresh() },
@@ -171,7 +173,7 @@ fun UudishimuScreen() {
                     }
                 }
 
-                // Nupu näitamine järgmise lehe laadimiseks
+                // Järgmise lehe laadimise nupp
                 if (news.isNotEmpty()) {
                     item {
                         Chip(
@@ -191,59 +193,31 @@ fun UudishimuScreen() {
     }
 }
 
-suspend fun fetchUudishimuNews(page: Int): List<NewsItem> = withContext(Dispatchers.IO) {
-    val url = if (page == 1) {
-        "https://www.stuudio.ee/uudishimu/"
-    } else {
-        "https://www.stuudio.ee/uudishimu/?page=$page"
+suspend fun fetchNewsFromApi(page: Int): List<NewsItem> = withContext(Dispatchers.IO) {
+    val apiUrl = "https://www.stuudio.ee/uudishimu/api/web/news?mode=normal&page=$page&rows=20&time=120"
+    val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 10_000
+        readTimeout = 10_000
+        setRequestProperty("User-Agent", "Mozilla/5.0")
+        setRequestProperty("Accept", "application/json")
     }
 
-    val doc = Jsoup.connect(url)
-        .userAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-        .header("Accept-Language", "et,et-EE;q=0.9,en;q=0.8")
-        .followRedirects(true)
-        .timeout(15_000)
-        .get()
+    val jsonString = conn.inputStream.bufferedReader().use { it.readText() }
+    val root = JSONObject(jsonString)
+    val itemsArray = root.optJSONArray("items") ?: return@withContext emptyList()
 
     val result = ArrayList<NewsItem>()
-    val seenTitles = HashSet<String>()
-    val timeRegex = Regex("""\b([ETKNRLP]?\d{1,2}:\d{2})\b""")
+    for (i in 0 until itemsArray.length()) {
+        val obj = itemsArray.optJSONObject(i) ?: continue
+        val title = obj.optString("title", "").trim()
+        if (title.isBlank()) continue
 
-    for (titleEl in doc.select("a.kast-title")) {
-        val title = titleEl.text().trim()
-        if (title.length < 5 || !seenTitles.add(title)) continue
+        val source = obj.optString("source", "").trim()
+        val time = obj.optString("time", obj.optString("date", "")).trim()
+        val meta = if (time.isNotBlank()) "$time  $source".trim() else source
+        val body = obj.optString("body", "").trim()
 
-        var card = titleEl.parent()
-        var steps = 0
-        while (card != null && steps < 3) {
-            val cls = card.className()
-            if (cls.contains("kast") && !cls.contains("kast-title")) break
-            card = card.parent()
-            steps++
-        }
-
-        val cardText = card?.text()?.trim().orEmpty()
-
-        // Kellaaeg ja allikas
-        var meta = ""
-        val timeMatch = timeRegex.find(cardText)
-        if (timeMatch != null) {
-            val after = cardText.substring(timeMatch.range.first).take(35)
-            meta = after.split("\n")[0].replace("H", "").trim()
-        }
-
-        // Lühikirjeldus (kui on olemas)
-        var summary = card?.select(".kast-desc, .kast-text, .kast-body, p")?.text()?.trim().orEmpty()
-        if (summary.isBlank() && cardText.contains(title)) {
-            val idx = cardText.indexOf(title)
-            val rest = cardText.substring(idx + title.length).trim()
-            if (rest.length > 10) {
-                summary = rest.take(300)
-            }
-        }
-
-        result.add(NewsItem(meta = meta, title = title, summary = summary))
-        if (result.size >= 40) break
+        result.add(NewsItem(meta = meta, title = title, summary = body))
     }
 
     result
