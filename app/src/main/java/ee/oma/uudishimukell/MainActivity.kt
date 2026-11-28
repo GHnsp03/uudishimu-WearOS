@@ -41,7 +41,9 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun UudishimuScreen() {
     var news by remember { mutableStateOf<List<NewsItem>>(emptyList()) }
+    var currentPage by remember { mutableStateOf(1) }
     var isLoading by remember { mutableStateOf(true) }
+    var isLoadingMore by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var expandedIndex by remember { mutableStateOf<Int?>(null) }
 
@@ -53,15 +55,36 @@ fun UudishimuScreen() {
             isLoading = true
             errorMsg = null
             expandedIndex = null
+            currentPage = 1
             try {
-                news = fetchUudishimuNews()
-                if (news.isEmpty()) {
+                val items = fetchUudishimuNews(page = 1)
+                news = items
+                if (items.isEmpty()) {
                     errorMsg = "Uudiseid ei leitud."
                 }
             } catch (e: Exception) {
                 errorMsg = "Viga: ${e.localizedMessage ?: "ühendus ebaõnnestus"}"
             } finally {
                 isLoading = false
+            }
+        }
+    }
+
+    fun loadNextPage() {
+        if (isLoadingMore) return
+        scope.launch {
+            isLoadingMore = true
+            val nextPage = currentPage + 1
+            try {
+                val newItems = fetchUudishimuNews(page = nextPage)
+                if (newItems.isNotEmpty()) {
+                    news = news + newItems
+                    currentPage = nextPage
+                }
+            } catch (e: Exception) {
+                // Vea korral jäävad olemasolevad uudised alles
+            } finally {
+                isLoadingMore = false
             }
         }
     }
@@ -85,19 +108,18 @@ fun UudishimuScreen() {
             ScalingLazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(
-                    top = 28.dp,
-                    bottom = 36.dp,
-                    start = 10.dp,
-                    end = 10.dp
-                ),
+                contentPadding = PaddingValues(top = 28.dp, bottom = 36.dp, start = 10.dp, end = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                // Ülemine värskendamise nupp
                 item {
                     Chip(
                         onClick = { refresh() },
                         label = {
-                            Text(if (isLoading) "Laen..." else "Värskenda (v2)")
+                            Text(if (isLoading) "Laen..." else "Värskenda")
+                        },
+                        secondaryLabel = {
+                            Text("Leht $currentPage", fontSize = 10.sp)
                         },
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -114,12 +136,11 @@ fun UudishimuScreen() {
                     }
                 }
 
+                // Uudiste nimekiri
                 itemsIndexed(news) { index, item ->
                     val isExpanded = expandedIndex == index
                     Card(
-                        onClick = {
-                            expandedIndex = if (isExpanded) null else index
-                        },
+                        onClick = { expandedIndex = if (isExpanded) null else index },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(modifier = Modifier.fillMaxWidth()) {
@@ -149,14 +170,37 @@ fun UudishimuScreen() {
                         }
                     }
                 }
+
+                // Nupu näitamine järgmise lehe laadimiseks
+                if (news.isNotEmpty()) {
+                    item {
+                        Chip(
+                            onClick = { loadNextPage() },
+                            label = {
+                                Text(
+                                    if (isLoadingMore) "Laen lehte ${currentPage + 1}..."
+                                    else "Laadi järgmine leht (${currentPage + 1})"
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
             }
         }
     }
 }
 
-suspend fun fetchUudishimuNews(): List<NewsItem> = withContext(Dispatchers.IO) {
-    val doc = Jsoup.connect("https://www.stuudio.ee/uudishimu/")
+suspend fun fetchUudishimuNews(page: Int): List<NewsItem> = withContext(Dispatchers.IO) {
+    val url = if (page == 1) {
+        "https://www.stuudio.ee/uudishimu/"
+    } else {
+        "https://www.stuudio.ee/uudishimu/?page=$page"
+    }
+
+    val doc = Jsoup.connect(url)
         .userAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+        .header("Accept-Language", "et,et-EE;q=0.9,en;q=0.8")
         .followRedirects(true)
         .timeout(15_000)
         .get()
@@ -165,55 +209,41 @@ suspend fun fetchUudishimuNews(): List<NewsItem> = withContext(Dispatchers.IO) {
     val seenTitles = HashSet<String>()
     val timeRegex = Regex("""\b([ETKNRLP]?\d{1,2}:\d{2})\b""")
 
-    // Viis 1: linkide kaudu
-    for (link in doc.select("a")) {
-        val title = link.text().trim()
-        if (title.length < 15) continue
-        if (title.contains("Soovid sama", ignoreCase = true)) continue
-        if (title.contains("Virhe", ignoreCase = true)) continue
-        if (!seenTitles.add(title)) continue
+    for (titleEl in doc.select("a.kast-title")) {
+        val title = titleEl.text().trim()
+        if (title.length < 5 || !seenTitles.add(title)) continue
 
-        var block = link.parent()
+        var card = titleEl.parent()
         var steps = 0
-        while (block != null && steps < 3) {
-            val txt = block.text()
-            if (timeRegex.containsMatchIn(txt) && txt.length < 2000) break
-            val nextParent = block.parent()
-            if (nextParent == null || nextParent.text().length > 3000) break
-            block = nextParent
+        while (card != null && steps < 3) {
+            val cls = card.className()
+            if (cls.contains("kast") && !cls.contains("kast-title")) break
+            card = card.parent()
             steps++
         }
 
-        val fullText = block?.text()?.trim().orEmpty()
-        val idx = fullText.indexOf(title)
+        val cardText = card?.text()?.trim().orEmpty()
 
+        // Kellaaeg ja allikas
         var meta = ""
-        var summary = ""
-        if (idx >= 0) {
-            meta = fullText.substring(0, idx).trim().removeSuffix("H").trim()
-            if (meta.length > 50) {
-                val match = timeRegex.find(meta)
-                meta = if (match != null) match.value else ""
+        val timeMatch = timeRegex.find(cardText)
+        if (timeMatch != null) {
+            val after = cardText.substring(timeMatch.range.first).take(35)
+            meta = after.split("\n")[0].replace("H", "").trim()
+        }
+
+        // Lühikirjeldus (kui on olemas)
+        var summary = card?.select(".kast-desc, .kast-text, .kast-body, p")?.text()?.trim().orEmpty()
+        if (summary.isBlank() && cardText.contains(title)) {
+            val idx = cardText.indexOf(title)
+            val rest = cardText.substring(idx + title.length).trim()
+            if (rest.length > 10) {
+                summary = rest.take(300)
             }
-            summary = fullText.substring(idx + title.length).trim().take(400)
         }
 
         result.add(NewsItem(meta = meta, title = title, summary = summary))
-        if (result.size >= 35) break
-    }
-
-    // Viis 2 (tagavara): loe otse tekstist kui lingid ei haakunud
-    if (result.isEmpty()) {
-        val bodyText = doc.body().text()
-        val regex = Regex("""([ETKNRLP]?\d{1,2}:\d{2}\s+[^H\n]{2,25}?\s+H)\s+([^\n]{15,220}?)""")
-        for (m in regex.findAll(bodyText)) {
-            val meta = m.groupValues[1].removeSuffix("H").trim()
-            val t = m.groupValues[2].trim()
-            if (seenTitles.add(t)) {
-                result.add(NewsItem(meta = meta, title = t, summary = ""))
-            }
-            if (result.size >= 35) break
-        }
+        if (result.size >= 40) break
     }
 
     result
